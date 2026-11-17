@@ -158,6 +158,39 @@ fn windows_family_names_find_their_faces() {
 }
 
 #[test]
+fn static_full_names_select_exact_collection_faces() {
+    fn check(db: &FontDb) {
+        assert!(db.has_family("DeckCraft Named Cuts Black"));
+        assert!(!db.has_family("DeckCraft Named Cuts Heavy"));
+        for (index, style, weight) in [(2, "Black", 900.0), (1, "Bold", 700.0), (0, "Regular", 400.0)] {
+            let full = format!("DeckCraft Named Cuts {style}");
+            for request in ["Regular", "Bold"] {
+                let face = db.document_face(&full.to_ascii_lowercase(), request);
+                assert_eq!((face.index(), face.style.as_str(), face.weight), (index, style, weight));
+                assert!(face.matches_name(&full));
+                assert!(face.covers('A'));
+            }
+            assert_eq!(db.document_face("DeckCraft Named Cuts", style).index(), index);
+        }
+        assert_eq!(db.document_face("DeckCraft Named Cuts Heavy", "Bold").id(), db.document_face(MISSING_FONT_FAMILY, "Bold").id());
+    }
+
+    let bytes = include_bytes!("../tests/fixtures/named-cuts.ttc");
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(bytes.to_vec()), 3);
+    check(&db);
+    let embedded = embedded_face(std::sync::Arc::new(bytes.to_vec()), "DeckCraft Named Cuts Black", "Regular").unwrap();
+    assert_eq!((embedded.index(), embedded.weight, embedded.embedded), (2, 900.0, true));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let db = FontDb::with_font_dirs(vec![dir]);
+        assert!(!db.is_loaded("DeckCraft Named Cuts Black"));
+        check(&db);
+    }
+}
+
+#[test]
 fn variable_font_instances_answer_to_their_windows_names() {
     // Windows lists a variable font's named instances other than Regular, Italic, Bold and
     // Bold Italic as families of their own, and documents name them that way ("Montserrat
