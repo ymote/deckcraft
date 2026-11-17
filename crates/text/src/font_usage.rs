@@ -78,9 +78,7 @@ pub fn font_usage(ctx: &Ctx, shape: &Shape, body: &TextBody) -> Vec<FontUse> {
                 requested.insert(0, sym.clone());
             }
             let missing_glyph = p.cells.get(cell.head).is_some_and(|c| c.glyphs.iter().any(|g| g.0 == 0));
-            let matches = requested
-                .first()
-                .is_some_and(|r| face.family.eq_ignore_ascii_case(r) || face.legacy.as_ref().is_some_and(|(name, _)| name.eq_ignore_ascii_case(r)));
+            let matches = requested.first().is_some_and(|r| face.matches_name(r));
             let reason = if missing_glyph {
                 "missing_glyph"
             } else if face.embedded {

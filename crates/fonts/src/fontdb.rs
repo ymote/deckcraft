@@ -184,6 +184,8 @@ pub struct FontFace {
     /// the typographic one: "Segoe UI Semibold" / "Regular" for Segoe UI Semibold. Documents name
     /// fonts this way.
     pub legacy: Option<(String, String)>,
+    /// Full face name (OpenType name ID 4), for exact requests naming a static cut.
+    full_name: Option<String>,
     /// usWeightClass-style weight (400 = regular).
     pub weight: f32,
     pub italic: bool,
@@ -279,6 +281,13 @@ impl std::fmt::Debug for FontFace {
 }
 
 impl FontFace {
+    /// Does this face answer to the requested typographic family, Windows family or static full name?
+    pub fn matches_name(&self, requested: &str) -> bool {
+        self.family.eq_ignore_ascii_case(requested)
+            || self.legacy.as_ref().is_some_and(|(name, _)| name.eq_ignore_ascii_case(requested))
+            || self.full_name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(requested))
+    }
+
     /// Stable font-file identity for cross-machine rendering diagnostics (no filesystem path).
     pub fn sha256(&self) -> &str {
         self.digest.get_or_init(|| {
@@ -376,7 +385,15 @@ impl FontFace {
 struct CatalogEntry {
     family: String,
     style: String,
+    full_name: Option<String>,
     path: std::path::PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CatalogEntry {
+    fn matches_name(&self, requested: &str) -> bool {
+        self.family.eq_ignore_ascii_case(requested) || self.full_name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(requested))
+    }
 }
 
 /// Process-wide font database.
@@ -502,7 +519,7 @@ const OUTLINE_TABLES: [&[u8; 4]; 4] = [b"glyf", b"CFF ", b"CFF2", b"VARC"];
 /// variable font is cataloged under its default style; its named instances appear once it loads.
 /// Faces with none of the [`OUTLINE_TABLES`] are left out.
 #[cfg(not(target_arch = "wasm32"))]
-fn file_face_names(path: &std::path::Path) -> Vec<(String, String)> {
+fn file_face_names(path: &std::path::Path) -> Vec<CatalogEntry> {
     use std::io::{Read, Seek, SeekFrom};
     /// Caps on what a (possibly damaged) file can make the scan read.
     const MAX_FACES: u32 = 256;
@@ -551,7 +568,11 @@ fn file_face_names(path: &std::path::Path) -> Vec<(String, String)> {
             let (family, style) = face_names(&f)?;
             // Cataloged under its Windows family too, so "Segoe UI Semibold" finds the file.
             let legacy = legacy_names(&f, &family);
-            Some(std::iter::once((family, style)).chain(legacy))
+            // A variable file's full name belongs to its default face, not each named instance.
+            let variable = records.as_chunks::<16>().0.iter().any(|r| r.starts_with(b"fvar"));
+            let full_name = if variable { None } else { name(&f, &[StringId::FULL_NAME]) };
+            let primary = CatalogEntry { family, style, full_name, path: path.into() };
+            Some(std::iter::once(primary).chain(legacy.map(|(family, style)| CatalogEntry { family, style, full_name: None, path: path.into() })))
         })
         .flatten()
         .collect()
@@ -813,7 +834,16 @@ fn make_face(bytes: FontBytes, index: u32, family: String, style: String, coords
     let instance = (!coords.is_empty())
         .then(|| harfrust::ShaperInstance::from_variations(&hb, settings.iter().map(|(t, v)| harfrust::Variation { tag: *t, value: *v })));
     let axis = |tag: &[u8; 4]| coords.iter().find(|(t, _)| t == tag).map(|(_, v)| *v);
-    let weight = axis(b"wght").unwrap_or(if coords.is_empty() { a.weight.value() } else { style_weight(&style) });
+    let static_face = f.axes().is_empty();
+    let weight = axis(b"wght").unwrap_or_else(|| {
+        if static_face {
+            static_weight(&style, a.weight.value())
+        } else if coords.is_empty() {
+            a.weight.value()
+        } else {
+            style_weight(&style)
+        }
+    });
     let italic = axis(b"ital")
         .map(|v| v >= 0.5)
         .or(axis(b"slnt").map(|v| v.abs() > 0.1))
@@ -824,6 +854,7 @@ fn make_face(bytes: FontBytes, index: u32, family: String, style: String, coords
         family,
         style,
         legacy,
+        full_name: if static_face { name(&f, &[StringId::FULL_NAME]) } else { None },
         weight,
         italic,
         upem: m.units_per_em.max(1) as f64,
@@ -902,7 +933,7 @@ fn choose_embedded(faces: &[Arc<FontFace>], family: &str, style: &str) -> Option
         .iter()
         .min_by_key(|f| {
             (
-                !f.family.eq_ignore_ascii_case(family),
+                !f.matches_name(family),
                 !f.style.eq_ignore_ascii_case(style),
                 f.italic != style_italic(style),
                 (f.weight - style_weight(style)).abs() as u32,
@@ -944,25 +975,37 @@ fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// Weight implied by a style name.
+const STYLE_WEIGHTS: &[(&str, f32)] = &[
+    ("extralight", 200.0),
+    ("ultralight", 200.0),
+    ("semibold", 600.0),
+    ("demibold", 600.0),
+    ("extrabold", 800.0),
+    ("ultrabold", 800.0),
+    ("hairline", 100.0),
+    ("thin", 100.0),
+    ("light", 300.0),
+    ("medium", 500.0),
+    ("bold", 700.0),
+    ("black", 900.0),
+    ("heavy", 900.0),
+];
+
+/// Weight implied by a requested style name.
 fn style_weight(style: &str) -> f32 {
     let s = norm(style);
-    const TABLE: &[(&str, f32)] = &[
-        ("extralight", 200.0),
-        ("ultralight", 200.0),
-        ("semibold", 600.0),
-        ("demibold", 600.0),
-        ("extrabold", 800.0),
-        ("ultrabold", 800.0),
-        ("hairline", 100.0),
-        ("thin", 100.0),
-        ("light", 300.0),
-        ("medium", 500.0),
-        ("bold", 700.0),
-        ("black", 900.0),
-        ("heavy", 900.0),
-    ];
-    TABLE.iter().find(|(k, _)| s.contains(k)).map(|(_, w)| *w).unwrap_or(400.0)
+    STYLE_WEIGHTS.iter().find(|(k, _)| s.contains(k)).map(|(_, w)| *w).unwrap_or(400.0)
+}
+
+/// Some static collections give every cut the default weight. Accept an explicit weight
+/// subfamily in that case only; a word within a style or family name need not denote weight.
+fn static_weight(style: &str, declared: f32) -> f32 {
+    if declared != 400.0 {
+        return declared;
+    }
+    let s = norm(style);
+    let weight = s.strip_suffix("italic").or_else(|| s.strip_suffix("oblique")).unwrap_or(&s);
+    STYLE_WEIGHTS.iter().find(|(k, _)| *k == weight).map(|(_, w)| *w).unwrap_or(declared)
 }
 
 // Resolve duplicate installed files within one atomic family load. Keep the original
@@ -1182,9 +1225,7 @@ impl FontDb {
                 if !font_file_ok(&meta) {
                     continue;
                 }
-                for (family, style) in file_face_names(&p) {
-                    found.push(CatalogEntry { family, style, path: p.clone() });
-                }
+                found.extend(file_face_names(&p));
             }
         }
         let n = found.len();
@@ -1208,7 +1249,7 @@ impl FontDb {
         // loads only that style's file, and the family's other files must still load later.
         let paths: Vec<std::path::PathBuf> = {
             let cat = self.read_catalog();
-            let mut p: Vec<_> = cat.iter().filter(|c| c.family.eq_ignore_ascii_case(family)).map(|c| c.path.clone()).collect();
+            let mut p: Vec<_> = cat.iter().filter(|c| c.matches_name(family)).map(|c| c.path.clone()).collect();
             p.sort();
             p.dedup();
             p
@@ -1281,16 +1322,14 @@ impl FontDb {
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.read_catalog().iter().any(|c| c.family.eq_ignore_ascii_case(family)) {
+        if self.read_catalog().iter().any(|c| c.matches_name(family)) {
             return true;
         }
         false
     }
 
     pub(crate) fn is_loaded(&self, family: &str) -> bool {
-        self.read_faces()
-            .iter()
-            .any(|f| f.family.eq_ignore_ascii_case(family) || f.legacy.as_ref().is_some_and(|(lf, _)| lf.eq_ignore_ascii_case(family)))
+        self.read_faces().iter().any(|f| f.matches_name(family))
     }
 
     /// A variable font's axes: (tag, name, min, default, max), empty for static fonts.
@@ -1364,7 +1403,8 @@ impl FontDb {
             }
         }
         if cands.is_empty() {
-            return None;
+            // A document may name the face itself (name ID 4) even with a Regular style flag.
+            return faces.iter().find(|f| f.full_name.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(family))).cloned();
         }
         if let Some(f) = cands.iter().find(|f| norm(&f.style) == ns) {
             return Some((*f).clone());
@@ -1693,6 +1733,16 @@ mod font_dir_tests {
             prefer_font_candidate(&mut out, &mut indices, face("Second", true, 200.));
             assert!(!out[1].has_variation_axes(), "a different weight is not an equivalent replacement");
         }
+    }
+
+    #[test]
+    fn static_weight_repairs_only_default_metadata_and_explicit_style_words() {
+        assert_eq!(static_weight("Heavy", 400.), 900.);
+        assert_eq!(static_weight("DemiBold Italic", 400.), 600.);
+        assert_eq!(static_weight("Extra Light", 400.), 200.);
+        assert_eq!(static_weight("Blackletter", 400.), 400.);
+        assert_eq!(static_weight("Regular", 350.), 350.);
+        assert_eq!(static_weight("Bold", 650.), 650.);
     }
 
     #[test]

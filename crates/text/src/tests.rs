@@ -2267,6 +2267,29 @@ fn locale_theme_font_selection_and_diagnostics_use_the_same_faces() {
 }
 
 #[test]
+fn static_named_cuts_use_the_same_weight_in_rendering_and_diagnostics() {
+    FontDb::global().add_font(include_bytes!("../../fonts/tests/fixtures/named-cuts.ttc").to_vec());
+    let (p, mut sh) = setup("A", 400., 200.);
+    let ctx = Ctx::for_slide(&p, &p.slides[0]).unwrap();
+    for (family, bold, style, synthetic) in [
+        ("DeckCraft Named Cuts Black", false, "Black", false),
+        ("DeckCraft Named Cuts Black", true, "Black", false),
+        ("DeckCraft Named Cuts", true, "Bold", false),
+        ("DeckCraft Named Cuts Regular", true, "Regular", true),
+    ] {
+        let props = &mut sh.text.as_mut().unwrap().paragraphs[0].runs[0].props;
+        props.font = Some(family.into());
+        props.bold = Some(bold);
+        let usage = super::font_usage(&ctx, &sh, sh.text.as_ref().unwrap());
+        assert_eq!((usage[0].reason, usage[0].actual.style.as_str(), usage[0].synthetic_bold), ("requested", style, synthetic));
+        let layout = lay(&p, &sh, 400., 200.);
+        let run = layout.runs.iter().find(|r| !r.cells.is_empty()).unwrap();
+        assert_eq!((run.face.id(), run.fake_bold), (usage[0].actual.id(), synthetic));
+        assert_eq!(run.glyphs[0].0, run.face.glyph_for('A'));
+    }
+}
+
+#[test]
 fn embedded_font_precedes_installed_names_without_changing_another_document() {
     let db = FontDb::global();
     let original = db.face("Inter", "Regular");
