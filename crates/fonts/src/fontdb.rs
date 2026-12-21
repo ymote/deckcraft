@@ -184,6 +184,11 @@ pub struct FontFace {
     /// the typographic one: "Segoe UI Semibold" / "Regular" for Segoe UI Semibold. Documents name
     /// fonts this way.
     pub legacy: Option<(String, String)>,
+    /// The full face name (`name` ID 4) when it differs from the typographic and legacy families
+    /// (e.g. a static cut named directly in a document).
+    pub full_name: Option<String>,
+    /// True when loaded from a presentation's embedded font stream.
+    pub embedded: bool,
     /// usWeightClass-style weight (400 = regular).
     pub weight: f32,
     pub italic: bool,
@@ -218,6 +223,8 @@ pub struct FontFace {
     bmp: std::sync::OnceLock<Box<[u64]>>,
     /// Colour glyph tables present (`is_color`), looked up on first use.
     color: std::sync::OnceLock<bool>,
+    /// Stable SHA-256 hex digest of the face's font bytes, computed on first use.
+    digest: std::sync::OnceLock<String>,
 }
 
 /// A cheap `Copy` handle to a face. Faces are never unloaded, so the handle lives for the rest of
@@ -276,6 +283,21 @@ impl std::fmt::Debug for FontFace {
 }
 
 impl FontFace {
+    /// Does this face answer to `requested` via its typographic family, Windows family, or full name?
+    pub fn matches_name(&self, requested: &str) -> bool {
+        self.family.eq_ignore_ascii_case(requested)
+            || self.legacy.as_ref().is_some_and(|(name, _)| name.eq_ignore_ascii_case(requested))
+            || self.full_name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(requested))
+    }
+
+    /// Stable font-file identity for cross-machine rendering diagnostics (no filesystem path).
+    pub fn sha256(&self) -> &str {
+        self.digest.get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(self.data()))
+        })
+    }
+
     pub fn data(&self) -> &[u8] {
         match &self.bytes {
             FontBytes::Static(b) => b,
@@ -618,6 +640,15 @@ fn legacy_names(f: &skrifa::FontRef<'_>, family: &str) -> Option<(String, String
     Some((legacy, name(f, &[StringId::SUBFAMILY_NAME]).unwrap_or_else(|| "Regular".into())))
 }
 
+/// A face's full name (`name` ID 4) when it adds a distinct name beyond `family` and `legacy`.
+fn full_face_name(f: &skrifa::FontRef<'_>, family: &str, legacy: &Option<(String, String)>) -> Option<String> {
+    let full = name(f, &[StringId::FULL_NAME])?;
+    if full.eq_ignore_ascii_case(family) || legacy.as_ref().is_some_and(|(lf, _)| full.eq_ignore_ascii_case(lf)) {
+        return None;
+    }
+    Some(full)
+}
+
 /// The Windows family and style a variable font's named instance answers to. Windows lists each
 /// instance other than Regular, Italic, Bold and Bold Italic as a family of its own, as the
 /// family's static files name themselves: "Montserrat ExtraBold" / "Regular" for the ExtraBold
@@ -762,17 +793,20 @@ fn make_face(bytes: FontBytes, index: u32, family: String, style: String, coords
     let instance = (!coords.is_empty())
         .then(|| harfrust::ShaperInstance::from_variations(&hb, settings.iter().map(|(t, v)| harfrust::Variation { tag: *t, value: *v })));
     let axis = |tag: &[u8; 4]| coords.iter().find(|(t, _)| t == tag).map(|(_, v)| *v);
-    let weight = axis(b"wght").unwrap_or(if coords.is_empty() { a.weight.value() } else { style_weight(&style) });
+    let weight = axis(b"wght").unwrap_or(if coords.is_empty() { static_weight(&style, a.weight.value()) } else { style_weight(&style) });
     let italic = axis(b"ital")
         .map(|v| v >= 0.5)
         .or(axis(b"slnt").map(|v| v.abs() > 0.1))
         .unwrap_or(!matches!(a.style, skrifa::attribute::Style::Normal) || style_italic(&style));
     let legacy = if coords.is_empty() { legacy_names(&f, &family) } else { instance_legacy_names(&family, &style) };
+    let full_name = if coords.is_empty() { full_face_name(&f, &family, &legacy) } else { None };
     Some(FontFace {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         family,
         style,
         legacy,
+        full_name,
+        embedded: false,
         weight,
         italic,
         upem: m.units_per_em.max(1) as f64,
@@ -791,6 +825,7 @@ fn make_face(bytes: FontBytes, index: u32, family: String, style: String, coords
         index,
         bmp: std::sync::OnceLock::new(),
         color: std::sync::OnceLock::new(),
+        digest: std::sync::OnceLock::new(),
     })
 }
 
@@ -827,25 +862,37 @@ fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
+const STYLE_WEIGHTS: &[(&str, f32)] = &[
+    ("extralight", 200.0),
+    ("ultralight", 200.0),
+    ("semibold", 600.0),
+    ("demibold", 600.0),
+    ("extrabold", 800.0),
+    ("ultrabold", 800.0),
+    ("hairline", 100.0),
+    ("thin", 100.0),
+    ("light", 300.0),
+    ("medium", 500.0),
+    ("bold", 700.0),
+    ("black", 900.0),
+    ("heavy", 900.0),
+];
+
 /// Weight implied by a style name.
 fn style_weight(style: &str) -> f32 {
     let s = norm(style);
-    const TABLE: &[(&str, f32)] = &[
-        ("extralight", 200.0),
-        ("ultralight", 200.0),
-        ("semibold", 600.0),
-        ("demibold", 600.0),
-        ("extrabold", 800.0),
-        ("ultrabold", 800.0),
-        ("hairline", 100.0),
-        ("thin", 100.0),
-        ("light", 300.0),
-        ("medium", 500.0),
-        ("bold", 700.0),
-        ("black", 900.0),
-        ("heavy", 900.0),
-    ];
-    TABLE.iter().find(|(k, _)| s.contains(k)).map(|(_, w)| *w).unwrap_or(400.0)
+    STYLE_WEIGHTS.iter().find(|(k, _)| s.contains(k)).map(|(_, w)| *w).unwrap_or(400.0)
+}
+
+/// Some static collections give every cut the default weight. Accept an explicit weight
+/// subfamily in that case only; a word within a style or family name need not denote weight.
+fn static_weight(style: &str, declared: f32) -> f32 {
+    if declared != 400.0 {
+        return declared;
+    }
+    let s = norm(style);
+    let weight = s.strip_suffix("italic").or_else(|| s.strip_suffix("oblique")).unwrap_or(&s);
+    STYLE_WEIGHTS.iter().find(|(k, _)| *k == weight).map(|(_, w)| *w).unwrap_or(declared)
 }
 
 fn style_italic(style: &str) -> bool {
@@ -1151,9 +1198,7 @@ impl FontDb {
     }
 
     pub(crate) fn is_loaded(&self, family: &str) -> bool {
-        self.read_faces()
-            .iter()
-            .any(|f| f.family.eq_ignore_ascii_case(family) || f.legacy.as_ref().is_some_and(|(lf, _)| lf.eq_ignore_ascii_case(family)))
+        self.read_faces().iter().any(|f| f.matches_name(family))
     }
 
     /// A variable font's axes: (tag, name, min, default, max), empty for static fonts.
@@ -1231,7 +1276,8 @@ impl FontDb {
             }
         }
         if cands.is_empty() {
-            return None;
+            // A document may name the face itself (name ID 4) even with a Regular style flag.
+            return faces.iter().find(|f| f.full_name.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(family))).cloned();
         }
         if let Some(f) = cands.iter().find(|f| norm(&f.style) == ns) {
             return Some((*f).clone());

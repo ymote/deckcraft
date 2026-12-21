@@ -2511,6 +2511,7 @@ dependencies = [
  "harfrust 0.13.3",
  "kurbo",
  "log",
+ "sha2",
  "skrifa 0.47.0",
  "unicode-bidi",
 ]

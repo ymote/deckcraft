@@ -66,6 +66,53 @@ pub fn used_fonts(p: &Presentation) -> Vec<String> {
     out
 }
 
+/// Read-only diagnostics from the renderer's font selection. Locations are source character
+/// ranges, never document text or local paths, so reports can be shared without either.
+pub fn inspect_fonts(p: &Presentation) -> serde_json::Value {
+    use serde_json::json;
+    let mut out = Vec::new();
+    for (slide_index, slide) in p.slides.iter().enumerate() {
+        let Some(ctx) = Ctx::for_slide(p, slide) else { continue };
+        deckcraft_model::walk(&slide.shapes, &mut |shape, _| {
+            let mut inspect = |body: &TextBody, cell: Option<(usize, usize)>| {
+                for f in deckcraft_text::font_usage(&ctx, shape, body) {
+                    out.push(json!({
+                        "slide": slide_index + 1,
+                        "shape": shape.id.0,
+                        "cell": cell,
+                        "paragraph": f.paragraph,
+                        "run": f.run,
+                        "start": f.start,
+                        "end": f.end,
+                        "requested": f.requested,
+                        "actual": f.actual.family,
+                        "style": f.actual.style,
+                        "faceIndex": f.actual.index(),
+                        "fontSha256": f.actual.sha256(),
+                        "variationCoordinates": f.actual.coords,
+                        "embedded": f.actual.embedded,
+                        "reason": f.reason,
+                        "missingGlyph": f.missing_glyph,
+                        "syntheticBold": f.synthetic_bold,
+                        "syntheticItalic": f.synthetic_italic,
+                    }));
+                }
+            };
+            if let Some(body) = &shape.text {
+                inspect(body, None);
+            }
+            if let ShapeKind::Table(t) = &shape.kind {
+                for (r, row) in t.rows.iter().enumerate() {
+                    for (c, cell) in row.cells.iter().enumerate() {
+                        inspect(&cell.text, Some((r, c)));
+                    }
+                }
+            }
+        });
+    }
+    json!(out)
+}
+
 fn body_fonts(ctx: &Ctx, s: &Shape, body: &TextBody, add: &mut dyn FnMut(String)) {
     for para in &body.paragraphs {
         let has_text = para.runs.iter().any(|r| !r.text.trim().is_empty());

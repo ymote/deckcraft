@@ -35,6 +35,7 @@ use deckcraft_model::{Fill, Shape};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod breaking;
+mod font_usage;
 mod layout;
 mod run;
 mod shape;
@@ -44,6 +45,7 @@ mod symbol;
 #[cfg(test)]
 use breaking::{LINE_PITCH, break_opportunities, measure_str};
 pub use craft::text::lists::autonum;
+pub use font_usage::{FontUse, font_usage, requested_fonts};
 #[cfg(test)]
 pub(crate) use layout::LAYOUT_PASSES;
 pub use layout::layout;
@@ -257,6 +259,30 @@ pub struct Pos {
 }
 
 impl TextLayout {
+    /// Count line wraps that break inside a word where Unicode / Latin line breaking does not
+    /// permit an opportunity (used to detect tight boxes forcing mid-word breaks).
+    pub fn forced_line_breaks(&self, body: &TextBody) -> usize {
+        let allowed: Vec<_> = body
+            .paragraphs
+            .iter()
+            .map(|p| {
+                let text = p.text();
+                (breaking::break_opportunities(&text, p.props.latin_line_break.unwrap_or(false)).0, text.chars().collect::<Vec<_>>())
+            })
+            .collect();
+        self.lines
+            .iter()
+            .filter(|line| {
+                allowed.get(line.para).is_some_and(|(a, chars)| {
+                    line.start < line.end
+                        && line.end < chars.len()
+                        && !chars.get(line.end).is_some_and(|c| c.is_whitespace())
+                        && a.get(line.end).is_some_and(|v| !v)
+                })
+            })
+            .count()
+    }
+
     /// The line containing a caret position (the later line at a soft wrap boundary).
     pub fn line_of(&self, pos: Pos) -> Option<usize> {
         self.line_of_affine(pos, Affinity::Downstream)

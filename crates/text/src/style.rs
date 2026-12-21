@@ -32,6 +32,7 @@ pub struct Opts<'a> {
 }
 
 pub(crate) struct Style {
+    pub(crate) family: String,
     pub(crate) face: Arc<FontFace>,
     pub(crate) size: f64,
     pub(crate) color: Rgba,
@@ -159,6 +160,7 @@ pub(crate) fn make_style(ctx: &Ctx, r: &RunProps, scale: f64, prompt: Option<Rgb
         _ => None,
     });
     Style {
+        family,
         face,
         size,
         color,
@@ -214,6 +216,30 @@ pub(crate) fn face_chain(ctx: &Ctx, st: &Style, slot: FontSlot, script: Option<S
         chain.push(st.face.clone());
     }
     chain
+}
+
+/// The family names requested for a cluster of `slot`/`script` in style `st`, in cascade order.
+pub(crate) fn requested_families(ctx: &Ctx, st: &Style, slot: FontSlot, script: Option<ScriptTag>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(3);
+    let mut push = |family: &str| {
+        let trimmed = family.trim();
+        if !trimmed.is_empty() && !out.iter().any(|f| f.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+    };
+    match slot {
+        FontSlot::EastAsian => st.ea.as_deref().into_iter().for_each(&mut push),
+        FontSlot::ComplexScript => st.cs.as_deref().into_iter().for_each(&mut push),
+        FontSlot::Latin => {}
+    }
+    if let Some(sc) = script.and_then(|t| std::str::from_utf8(&t).ok().map(String::from)) {
+        let set = if st.major { &ctx.master.theme.fonts.major } else { &ctx.master.theme.fonts.minor };
+        if let Some(f) = set.script(&sc) {
+            push(f);
+        }
+    }
+    push(&st.family);
+    out
 }
 
 /// Space before or after a paragraph, points. Shrink-on-overflow's line spacing reduction
